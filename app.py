@@ -87,13 +87,20 @@ def parse_cues(content: str) -> list[tuple[str, str]]:
     return cues
 
 
-def convert_subtitle_to_srt(content: str, src: str = "eng_Latn", dst: str = "mya_Mymr") -> str:
+def convert_subtitle_to_srt(
+    content: str,
+    src: str = "eng_Latn",
+    dst: str = "mya_Mymr",
+    limit: int | None = None,
+) -> str:
     cues = parse_cues(content)
+    if limit is not None and limit > 0:
+        cues = cues[:limit]
     if not cues:
         return ""
 
     dialogues = [d for _, d in cues]
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         translated_list = list(pool.map(lambda d: translate_line(d, src=src, dst=dst), dialogues))
 
     out_blocks: list[str] = []
@@ -108,8 +115,10 @@ async def translate_sub(
     sub_url: str = Query(...),
     src: str = Query("eng_Latn"),
     dst: str = Query("mya_Mymr"),
+    limit: int | None = Query(None),
 ):
-    key = hashlib.sha256(f"{src}:{dst}:{sub_url}".encode()).hexdigest()
+    cache_key_raw = f"{src}:{dst}:{sub_url}:limit={limit}"
+    key = hashlib.sha256(cache_key_raw.encode()).hexdigest()
     cache_file = os.path.join(CACHE_DIR, f"{key}.srt")
 
     if os.path.exists(cache_file):
@@ -121,7 +130,7 @@ async def translate_sub(
         resp.raise_for_status()
         raw_sub = resp.text
 
-    translated_srt = convert_subtitle_to_srt(raw_sub, src=src, dst=dst)
+    translated_srt = convert_subtitle_to_srt(raw_sub, src=src, dst=dst, limit=limit)
 
     if translated_srt.strip():
         with open(cache_file, "w", encoding="utf-8") as f:
