@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import re
@@ -22,7 +23,6 @@ def to_srt_time(ts: str) -> str:
     t = ts.strip().replace(".", ",")
     parts = t.split(":")
     if len(parts) == 2:
-        # MM:SS,mmm -> 00:MM:SS,mmm
         return f"00:{parts[0].zfill(2)}:{parts[1]}"
     if len(parts) == 3:
         return f"{parts[0].zfill(2)}:{parts[1]}:{parts[2]}"
@@ -30,7 +30,6 @@ def to_srt_time(ts: str) -> str:
 
 
 def clean_cue_text(lines: list[str]) -> str:
-    # Remove VTT styling/voice tags like <v Speaker>, <c.color>, <b>, <i>, etc.
     joined = " ".join(lines)
     joined = re.sub(r"<[^>]+>", "", joined)
     return " ".join(joined.split()).strip()
@@ -48,16 +47,13 @@ def translate_line(text: str, src: str = "eng_Latn", dst: str = "mya_Mymr") -> s
         "--repetition-penalty", "1.0",
         "--text", clean,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     out = res.stdout.strip()
     return out if out else clean
 
 
 def parse_cues(content: str) -> list[tuple[str, str]]:
-    """Returns list of (srt_timestamp_line, dialogue_text) for both SRT and VTT."""
     text = content.lstrip("\ufeff").strip()
-
-    # Strip WebVTT header and NOTE / STYLE blocks
     if text.startswith("WEBVTT"):
         text = re.sub(r"^WEBVTT[^\n]*\n?", "", text, count=1)
 
@@ -66,9 +62,7 @@ def parse_cues(content: str) -> list[tuple[str, str]]:
 
     for block in blocks:
         lines = [ln.strip("\r") for ln in block.splitlines() if ln.strip() != ""]
-        if not lines:
-            continue
-        if lines[0].startswith(("NOTE", "STYLE")):
+        if not lines or lines[0].startswith(("NOTE", "STYLE")):
             continue
 
         ts_match = None
@@ -95,18 +89,23 @@ def parse_cues(content: str) -> list[tuple[str, str]]:
 
 def convert_subtitle_to_srt(content: str, src: str = "eng_Latn", dst: str = "mya_Mymr") -> str:
     cues = parse_cues(content)
-    out_blocks: list[str] = []
+    if not cues:
+        return ""
 
-    for idx, (ts, dialogue) in enumerate(cues, start=1):
-        translated = translate_line(dialogue, src=src, dst=dst)
+    dialogues = [d for _, d in cues]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        translated_list = list(pool.map(lambda d: translate_line(d, src=src, dst=dst), dialogues))
+
+    out_blocks: list[str] = []
+    for idx, ((ts, _), translated) in enumerate(zip(cues, translated_list), start=1):
         out_blocks.append(f"{idx}\n{ts}\n{translated}")
 
-    return "\n\n".join(out_blocks) + ("\n" if out_blocks else "")
+    return "\n\n".join(out_blocks) + "\n"
 
 
 @app.get("/translate-sub", response_class=PlainTextResponse)
 async def translate_sub(
-    sub_url: str = Query(..., description="URL to .srt or .vtt file"),
+    sub_url: str = Query(...),
     src: str = Query("eng_Latn"),
     dst: str = Query("mya_Mymr"),
 ):
@@ -124,7 +123,8 @@ async def translate_sub(
 
     translated_srt = convert_subtitle_to_srt(raw_sub, src=src, dst=dst)
 
-    with open(cache_file, "w", encoding="utf-8") as f:
-        f.write(translated_srt)
+    if translated_srt.strip():
+        with open(cache_file, "w", encoding="utf-8") as f:
+            f.write(translated_srt)
 
     return translated_srt
