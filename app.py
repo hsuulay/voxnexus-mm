@@ -13,9 +13,31 @@ MODEL_PATH = "/app/model/VoxNexus-MT-0.6B-Q4_0.gguf"
 CACHE_DIR = "/app/cache"
 os.makedirs(CACHE_DIR, exist_ok=True)
 
+TS_RE = re.compile(
+    r"((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})"
+)
+
+
+def to_srt_time(ts: str) -> str:
+    t = ts.strip().replace(".", ",")
+    parts = t.split(":")
+    if len(parts) == 2:
+        # MM:SS,mmm -> 00:MM:SS,mmm
+        return f"00:{parts[0].zfill(2)}:{parts[1]}"
+    if len(parts) == 3:
+        return f"{parts[0].zfill(2)}:{parts[1]}:{parts[2]}"
+    return t
+
+
+def clean_cue_text(lines: list[str]) -> str:
+    # Remove VTT styling/voice tags like <v Speaker>, <c.color>, <b>, <i>, etc.
+    joined = " ".join(lines)
+    joined = re.sub(r"<[^>]+>", "", joined)
+    return " ".join(joined.split()).strip()
+
 
 def translate_line(text: str, src: str = "eng_Latn", dst: str = "mya_Mymr") -> str:
-    clean = " ".join(re.sub(r"<[^>]+>", "", text).split()).strip()
+    clean = clean_cue_text([text])
     if not clean:
         return ""
     cmd = [
@@ -31,40 +53,64 @@ def translate_line(text: str, src: str = "eng_Latn", dst: str = "mya_Mymr") -> s
     return out if out else clean
 
 
-def convert_srt_text(srt_text: str, src: str = "eng_Latn", dst: str = "mya_Mymr") -> str:
-    blocks = re.split(r"\r?\n\r?\n", srt_text.strip())
-    output_blocks = []
-    idx = 1
+def parse_cues(content: str) -> list[tuple[str, str]]:
+    """Returns list of (srt_timestamp_line, dialogue_text) for both SRT and VTT."""
+    text = content.lstrip("\ufeff").strip()
+
+    # Strip WebVTT header and NOTE / STYLE blocks
+    if text.startswith("WEBVTT"):
+        text = re.sub(r"^WEBVTT[^\n]*\n?", "", text, count=1)
+
+    blocks = re.split(r"\r?\n\r?\n", text.strip())
+    cues: list[tuple[str, str]] = []
 
     for block in blocks:
         lines = [ln.strip("\r") for ln in block.splitlines() if ln.strip() != ""]
-        if len(lines) < 2:
+        if not lines:
+            continue
+        if lines[0].startswith(("NOTE", "STYLE")):
             continue
 
-        # line 0 = index, line 1 = timestamp (or line 0 = timestamp if index omitted)
-        if "-->" in lines[0]:
-            ts = lines[0]
-            dialogue = " ".join(lines[1:])
-        elif len(lines) >= 3 and "-->" in lines[1]:
-            ts = lines[1]
-            dialogue = " ".join(lines[2:])
-        else:
+        ts_match = None
+        dialogue_lines: list[str] = []
+
+        for i, ln in enumerate(lines[:3]):
+            m = TS_RE.search(ln)
+            if m:
+                start_srt = to_srt_time(m.group(1))
+                end_srt = to_srt_time(m.group(2))
+                ts_match = f"{start_srt} --> {end_srt}"
+                dialogue_lines = lines[i + 1 :]
+                break
+
+        if not ts_match or not dialogue_lines:
             continue
 
+        dialogue = clean_cue_text(dialogue_lines)
+        if dialogue:
+            cues.append((ts_match, dialogue))
+
+    return cues
+
+
+def convert_subtitle_to_srt(content: str, src: str = "eng_Latn", dst: str = "mya_Mymr") -> str:
+    cues = parse_cues(content)
+    out_blocks: list[str] = []
+
+    for idx, (ts, dialogue) in enumerate(cues, start=1):
         translated = translate_line(dialogue, src=src, dst=dst)
-        output_blocks.append(f"{idx}\n{ts}\n{translated}")
-        idx += 1
+        out_blocks.append(f"{idx}\n{ts}\n{translated}")
 
-    return "\n\n".join(output_blocks) + "\n"
+    return "\n\n".join(out_blocks) + ("\n" if out_blocks else "")
 
 
-@app.get("/translate-srt", response_class=PlainTextResponse)
-async def translate_srt(
-    srt_url: str = Query(...),
+@app.get("/translate-sub", response_class=PlainTextResponse)
+async def translate_sub(
+    sub_url: str = Query(..., description="URL to .srt or .vtt file"),
     src: str = Query("eng_Latn"),
     dst: str = Query("mya_Mymr"),
 ):
-    key = hashlib.sha256(f"{src}:{dst}:{srt_url}".encode()).hexdigest()
+    key = hashlib.sha256(f"{src}:{dst}:{sub_url}".encode()).hexdigest()
     cache_file = os.path.join(CACHE_DIR, f"{key}.srt")
 
     if os.path.exists(cache_file):
@@ -72,11 +118,11 @@ async def translate_srt(
             return f.read()
 
     async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-        resp = await client.get(srt_url)
+        resp = await client.get(sub_url)
         resp.raise_for_status()
-        raw_srt = resp.text
+        raw_sub = resp.text
 
-    translated_srt = convert_srt_text(raw_srt, src=src, dst=dst)
+    translated_srt = convert_subtitle_to_srt(raw_sub, src=src, dst=dst)
 
     with open(cache_file, "w", encoding="utf-8") as f:
         f.write(translated_srt)
